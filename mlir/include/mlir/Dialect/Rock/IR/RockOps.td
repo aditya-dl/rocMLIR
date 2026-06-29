@@ -546,6 +546,38 @@ def Rock_GridwiseGemmOp
   let hasVerifier = 1;
 }
 
+// gridwise_gemv
+//
+// A dedicated GEMV op for the M=1 decode case. The general gridwise_gemm path
+// floors mPerBlock at 16 (WMMA) / 32 (general cuwave structure), padding a
+// single-row M=1 decode matmul up to a full M tile (15/16+ rows of wasted
+// streaming). gridwise_gemv expresses C[1,N] = A[1,K] * B[K,N] with NO M tile:
+// one wave (or N-tile of waves) per output column, the lanes cooperating on a
+// K-parallel reduction (gpu.subgroup_reduce, lowered to DPP downstream). grid is
+// sized by N only. Shares the GeneralGemmParamsAttr carrier with gridwise_gemm
+// (blockSize + kPerBlock are read; the M tile fields are ignored by lowering).
+def Rock_GridwiseGemvOp
+    : Rock_Op<"gridwise_gemv",
+              [DeclareOpInterfaceMethods<RockGemmFeaturesInterface>,
+               DeclareOpInterfaceMethods<MemoryEffectsOpInterface>,
+               RockFusionRoot]>,
+      Arguments<(ins Arg<MemRefRankOf<GemmInputTypes, [3]>, "matrix A view">:$a,
+          Arg<MemRefRankOf<GemmInputTypes, [3]>, "matrix B view">:$b,
+          Arg<MemRefRankOf<GemmAccumulatorTypes, [3]>, "matrix C view">:$c,
+          OptionalAttr<Rock_GemmFeaturesAttr>:$features,
+          StoreMethodAttr:$storeMethod, I32Attr:$blockSize, I32Attr:$gridSize,
+          Rock_GeneralGemmParamsAttr:$params)> {
+  let summary = "Gridwise GEMV (zero-pad M=1 decode)";
+  let description = [{
+    The `rock.gridwise_gemv` op computes a gridwise GEMV for the M=1 decode case
+    without padding the M dimension. C[g,1,N] = A[g,1,K] * B[g,K,N].
+  }];
+  let assemblyFormat = [{
+    $c `=` $a `*` $b `storeMethod` `(` $storeMethod `)` (`features` `=` $features^)? attr-dict `:` type($c) `=` type($a) `*` type($b)
+  }];
+  let hasVerifier = 1;
+}
+
 // gridwise_gemm_accel
 def Rock_GridwiseGemmAccelOp
     : Rock_Op<"gridwise_gemm_accel",

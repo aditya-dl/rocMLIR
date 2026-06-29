@@ -22,6 +22,7 @@
 
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/LogicalResult.h"
+#include "llvm/Support/Process.h"
 #include "llvm/Support/raw_ostream.h"
 #include <optional>
 
@@ -198,7 +199,22 @@ void AffixTuningParameters::affixTuningParametersImpl(
 
   StringRef archStr = rock::getArchValue(op);
   rock::AmdArchInfo archInfo = rock::lookupArchInfo(archStr);
-  if (archInfo.isAccel(op)) {
+  // M=1 decode GEMV fast-path routing. LLM decode runs every weight matmul
+  // at M=1 (one new token). The WMMA accel path requires an M-tile >= 16, so M=1
+  // is padded up to mPerBlock and >15/16 of the work is thrown away. Route M=1
+  // gemms to the non-accel (general) path instead, which does not emit WMMA tiles.
+  // IR-verifiable: emits rock.gridwise_gemm (general) rather than
+  // rock.gridwise_gemm_accel. (Padding removal is handled in GemmToGridwise.)
+  // env gate to force M=1 back onto the WMMA accel path, so ONE build can
+  // produce both the gemv arm (default) and a WMMA control arm for a confound-free
+  // A/B (e.g. attributing the hipGraph speedup to gemv-vs-WMMA). Set
+  // MIGRAPHX_FORCE_WMMA_M1=1 to disable the gemv fast path. Diagnostic flag; the
+  // {128,256} crash that motivated removing the earlier gate is now fixed (v3.6
+  // divide-N filter), so forcing WMMA is safe again.
+  static const bool forceWmmaM1 =
+      llvm::sys::Process::GetEnv("MIGRAPHX_FORCE_WMMA_M1").has_value();
+  const bool isM1Gemv = (op.getGemmSize().m == 1) && not forceWmmaM1;
+  if (archInfo.isAccel(op) && !isM1Gemv) {
     GemmFeatures features = archInfo.defaultFeatures;
     auto populateParamsAccelPtr = PopulateParamsAccel::select(features);
     AccelGemmParamsAttr validParams;

@@ -110,6 +110,11 @@ def RockGridwiseGemmToBlockwisePass : Pass<"rock-gridwise-gemm-to-blockwise", ":
   let dependentDialects = ["rock::RockDialect", "affine::AffineDialect", "gpu::GPUDialect", "vector::VectorDialect", "memref::MemRefDialect", "linalg::LinalgDialect", "scf::SCFDialect"];
 }
 
+def RockGemvLoweringPass : Pass<"rock-gemv-lowering", "::mlir::func::FuncOp"> {
+  let summary = "lower rock.gridwise_gemv (zero-pad M=1 decode GEMV) to block/threadwise ops";
+  let dependentDialects = ["rock::RockDialect", "gpu::GPUDialect", "memref::MemRefDialect", "scf::SCFDialect", "arith::ArithDialect", "vector::VectorDialect"];
+}
+
 def RockLinalgAlignPass : Pass<"rock-linalg-align", "::mlir::func::FuncOp"> {
   let summary = "expand linalg ops aligned with threadwise copy";
   let dependentDialects = ["rock::RockDialect", "linalg::LinalgDialect", "vector::VectorDialect", "memref::MemRefDialect", "gpu::GPUDialect"];

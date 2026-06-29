@@ -738,7 +738,17 @@ GemmRewritePattern::matchAndRewrite(GemmOp op, GemmOpAdaptor adaptor,
         normalizeMatrix(scaleB, rw, loc, transposeScaleB, "gemmK", "gemmN");
   }
 
-  const int64_t splitKFactor = op.getParams()->getSplitKFactor();
+  // detect the M=1 decode GEMV here (before splitK) so we can skip the
+  // splitK transform for it. The gemv lowering already does its own in-block
+  // K-parallel reduction with storeMethod=set; applying splitK on top would add
+  // an atomic-add K-split grid dimension the gemv kernel doesn't honor, double-
+  // counting / racing the output (manifested as -nan on splitK>1 tuning configs).
+  // aShape is post-normalize <gemmK, gemmM>, so M is the last dim.
+  bool isM1GemvEarly = isa<GeneralGemmParamsAttr>(params) &&
+                       aShape[aShape.size() - 1] == 1;
+
+  const int64_t splitKFactor =
+      isM1GemvEarly ? 1 : op.getParams()->getSplitKFactor();
   if (splitKFactor > 1) {
     auto maybeSplitk = arrangeSplitKTransform(rw, op, loc, splitKFactor, a, b,
                                               c, scaleA, scaleB);
@@ -763,8 +773,17 @@ GemmRewritePattern::matchAndRewrite(GemmOp op, GemmOpAdaptor adaptor,
   GemmSize size(/*g=*/aShape[0], /*m=*/aShape[2], /*k=*/aShape[1],
                 /*n=*/bShape[2]);
 
+  // M=1 decode GEMV path. AffixTuningParameters routed this op to general
+  // (non-accel) params precisely so it can take the zero-pad gemv lowering. The
+  // general gemm path below would pad M=1 up to the cuwave M-tile floor (32);
+  // gridwise_gemv has no M tile, so we must NOT apply M padding here. K padding
+  // is still applied (the K-reduction tiles K like the general path).
+  bool isM1Gemv = isa<GeneralGemmParamsAttr>(params) && size.m == 1;
+
   GemmSize extraPad =
       requiredPadding(params, size).value_or(GemmSize{0, 0, 0, 0});
+  if (isM1Gemv)
+    extraPad.m = 0;
 
   a = padMatrix(a, rw, loc, "gemmK", extraPad.k, "gemmM", extraPad.m);
   b = padMatrix(b, rw, loc, "gemmK", extraPad.k, "gemmN", extraPad.n);
@@ -803,7 +822,11 @@ GemmRewritePattern::matchAndRewrite(GemmOp op, GemmOpAdaptor adaptor,
 
   StringAttr arch = rock::getArchValue(op);
   rock::AmdArchInfo archInfo = rock::lookupArchInfo(arch);
-  bool isAccel = archInfo.isAccel(op);
+  // the params attribute set by AffixTuningParameters is the source of
+  // truth for accel-vs-general (an M=1 decode GEMV is routed to the general path
+  // even though archInfo.isAccel(op) is true, because WMMA pads M=1 to a 16-row
+  // tile). Decide on the params type so both passes stay consistent.
+  bool isAccel = isa<RockAccelTuningParamAttrInterface>(params);
 
   if (isAccel && !blockSize)
     return op.emitOpError("block size must be set at lowering");
@@ -811,12 +834,30 @@ GemmRewritePattern::matchAndRewrite(GemmOp op, GemmOpAdaptor adaptor,
   if (!gridSize)
     return op.emitOpError("grid size must be set at lowering");
 
-  auto accumulator = getAccumulator(a, b, c, rw, loc);
+  // the gemv kernel accumulates in f32 internally and type-converts to the
+  // destination element type at its leader store, so it writes the real output
+  // `c` directly. It must NOT use the f32 accumulator buffer getAccumulator()
+  // creates for gemm — that would leave a trailing truncf linalg.generic with no
+  // ThreadwiseWriteAllOp producer, which RockLinalgAlignPass cannot fuse and
+  // fails on. Bypass the accumulator (and the truncf generic below) for gemv.
+  auto accumulator = isM1Gemv ? c : getAccumulator(a, b, c, rw, loc);
   if (isAccel) {
     GridwiseGemmAccelOp::create(
         rw, loc, a, b, accumulator, scaleA, scaleB, op.getFeaturesAttr(),
         op.getStoreMethodAttr(), blockSize, gridSize,
         cast<RockAccelTuningParamAttrInterface>(params));
+  } else if (isM1Gemv) {
+    // zero-pad M=1 decode GEMV. No accel, no M tile. The block size
+    // comes from the GeneralGemmParamsAttr (not the derived-block-size attr the
+    // accel path uses), so the gemv lowers consistently whether or not the
+    // derived attr was set upstream.
+    assert(!scaleA && !scaleB && "scaling not supported for gemv");
+    auto gemvParams = cast<GeneralGemmParamsAttr>(params);
+    IntegerAttr gemvBlockSize =
+        rw.getI32IntegerAttr(gemvParams.getBlockSize());
+    GridwiseGemvOp::create(rw, loc, a, b, accumulator, op.getFeaturesAttr(),
+                           op.getStoreMethodAttr(), gemvBlockSize, gridSize,
+                           gemvParams);
   } else {
     assert(!scaleA && !scaleB &&
            "scaling not supported for non-accelerated gemm");
@@ -1047,9 +1088,11 @@ LogicalResult GemmRewritePattern::computeGridSize(ConversionPatternRewriter &rw,
   auto mPerBlock{0};
   auto nPerBlock{0};
 
-  StringAttr arch = rock::getArchValue(op);
-  rock::AmdArchInfo archInfo = rock::lookupArchInfo(arch);
-  bool isAccel = archInfo.isAccel(op);
+  // decide accel-vs-general from the params type set by AffixTuningParameters
+  // (an M=1 decode GEMV is routed to general params even though archInfo.isAccel is
+  // true). Keying on the params type keeps grid-size computation consistent with the
+  // routing + emission decisions.
+  bool isAccel = isa<RockAccelTuningParamAttrInterface>(params);
   if (isAccel) {
     LLVM_DEBUG(llvm::dbgs() << "computeGridSize: isAccel\n");
     if (!isa<RockAccelTuningParamAttrInterface>(params)) {
@@ -1069,7 +1112,15 @@ LogicalResult GemmRewritePattern::computeGridSize(ConversionPatternRewriter &rw,
     mPerBlock = tuningParams.getMPerBlock();
     nPerBlock = tuningParams.getNPerBlock();
   }
-  const auto gridSize = (M / mPerBlock) * (N / nPerBlock) * G;
+  // M=1 decode GEMV grid is N-tiled only (one block per nPerBlock output
+  // columns, no M tiling). M is unpadded (==1) so the general (M/mPerBlock)
+  // formula would floor to 0; gemv tiles N and parallelizes K within a block.
+  int64_t gridSize;
+  if (!isAccel && M == 1) {
+    gridSize = math_util::integer_divide_ceil(N, nPerBlock) * G;
+  } else {
+    gridSize = (M / mPerBlock) * (N / nPerBlock) * G;
+  }
   LLVM_DEBUG(llvm::dbgs() << "computeGridSize: gridSize=" << gridSize
                           << "(M=" << M << ", N=" << N << ", G=" << G
                           << ", mPerBlock=" << mPerBlock
@@ -1120,7 +1171,8 @@ void RockGemmToGridwisePass::runOnOperation() {
   target.addIllegalOp<rock::GemmOp, rock::AttentionOp,
                       rock::GemmElementwiseGemmOp>();
   target.addLegalOp<rock::TransformOp, rock::GridwiseGemmOp,
-                    rock::GridwiseGemmAccelOp, rock::GridwiseAttentionAccelOp,
+                    rock::GridwiseGemmAccelOp, rock::GridwiseGemvOp,
+                    rock::GridwiseAttentionAccelOp,
                     memref::AllocOp, linalg::GenericOp, arith::TruncIOp,
                     arith::ExtFOp, arith::ExtSIOp, arith::TruncFOp>();
 

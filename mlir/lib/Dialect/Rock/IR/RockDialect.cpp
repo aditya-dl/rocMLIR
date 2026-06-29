@@ -1332,7 +1332,13 @@ SmallVector<mlir::Type> GridwiseGemmAccelOp::getTypesForFeature() {
   return {getA().getType()};
 }
 
+SmallVector<mlir::Type> GridwiseGemvOp::getTypesForFeature() {
+  return {getA().getType()};
+}
+
 LogicalResult GridwiseGemmOp::verify() { return verifyGridwiseGemm(*this); }
+
+LogicalResult GridwiseGemvOp::verify() { return verifyGridwiseGemm(*this); }
 
 LogicalResult GridwiseGemmAccelOp::verify() {
   Value scaleA = getScaleA();
@@ -1355,6 +1361,11 @@ void GridwiseGemmOp::getEffects(
 }
 
 void GridwiseGemmAccelOp::getEffects(
+    SmallVectorImpl<MemoryEffects::EffectInstance> &effects) {
+  getGemmEffects(*this, effects);
+}
+
+void GridwiseGemvOp::getEffects(
     SmallVectorImpl<MemoryEffects::EffectInstance> &effects) {
   getGemmEffects(*this, effects);
 }

@@ -630,7 +630,87 @@ static void createGemmTuningRangeBF(TuningParamSet *newSpace,
   // hardcode to use heuristics
   int64_t outputSwizzle{2}, wavesPerEU{0}, gridGroupSize{0};
   OpBuilder b(gemmOp.getContext());
-  if (archInfo.isAccel(gemmOp)) {
+  // M=1 decode GEMV is routed to the general (non-WMMA) path in
+  // AffixTuningParameters, so its tuning space must be the general (v3:) space,
+  // not the accel (v4:) space. Generating v4: configs for an M=1 gemm produces
+  // perf_config strings the general lowering rejects ("MLIR backend compilation
+  // failed"). Force the general branch for M=1 so the config kind matches.
+  const bool isM1Gemv = (gemmOp.getGemmSize().m == 1);
+  // M=1 decode GEMV — emit a SMALL gemv-tailored config set, NOT the full
+  // general-gemm grid. The general grid (validRangeGeneralGemmParams) picks
+  // mPerBlock/nPerBlock for a real M-dimension and most configs are low-occupancy
+  // for M=1 (the FFN-down 24-workgroup underutilization). The gemv kernel
+  // (GemvLowering.cpp) is fully general over (blockSize, nPerBlock): it maps
+  // threadsPerColumn = max(1, blockSize/nPerBlock) and grid = ceil(N/nPerBlock)*G.
+  // Smaller nPerBlock => more workgroups => fills the CUs (the lever). mPerBlock is
+  // unused by the gemv (M=1, no M tile). We bypass PopulateParams::paramsProbablyValid
+  // (its general-gemm cluster divisibility would reject mPerBlock=1) and hand-pick a
+  // compact, occupancy-sane set so the autotuner only sees good configs.
+  if (isM1Gemv) {
+    // (blockSize, nPerBlock) pairs. Small nPerBlock -> many small workgroups
+    // (fills CUs, but more launch overhead in the back-to-back decode loop);
+    // large nPerBlock -> fewer, fatter workgroups (less per-token launch overhead,
+    // important now that each thread vectorizes V=8 columns along N). A range of
+    // both lets the per-shape autotuner pick the launch-overhead-vs-occupancy
+    // sweet spot. blockSize range trades K-parallelism vs occupancy.
+    const std::vector<uint32_t> gemvBlockSizes = {64, 128, 256};
+    const std::vector<int64_t> gemvNPerBlock = {16, 32, 64, 128, 256};
+    const std::vector<int64_t> gemvKPerBlock = {8, 16};
+    // ONLY emit nPerBlock values that EVENLY DIVIDE N. A config with
+    // nPerBlock that does not divide N forces the last N-block to be padded
+    // (nFull = ceil(N/nPerBlock)*nPerBlock > N); that padded tail drives both the
+    // vectorized B-load and the threadwise_write_all writeback view into the
+    // [N, nFull) region, which faults at launch ("unspecified launch failure",
+    // CAPTURED 2026-06-24: nPerBlock=256 on vocab N=151936, 151936 % 256 = 128).
+    // An nPerBlock that does not tile N evenly is wasteful anyway, so restricting
+    // to divisors is both the correctness fix AND a strictly-better tuning space.
+    // N is a multiple of V by construction (V chosen to divide N in GemvLowering),
+    // and every divisor here is itself a multiple of the smallest tile, so the
+    // surviving configs are exactly the safe, evenly-tiling ones.
+    const int64_t gemvN = gemmOp.getGemmSize().n;
+    for (uint32_t blockSize : gemvBlockSizes) {
+      for (int64_t nPerBlock : gemvNPerBlock) {
+        if (gemvN % nPerBlock != 0)
+          continue;
+        for (int64_t kPerBlock : gemvKPerBlock) {
+          // GeneralGemmParamsAttr(ctx, blockSize, kPerBlock, mPerBlock, nPerBlock,
+          //   kPerThread, mPerThread, nPerThread, kpack, splitKFactor,
+          //   scheduleVersion, outputSwizzle). mPerBlock=1 (M=1, gemv has no M
+          //   tile); mPerThread=nPerThread=kpack=1 (gemv does its own mapping);
+          //   splitKFactor=1 (gemv does its own K-parallel reduction; splitK is
+          //   force-disabled for the gemv in GemmToGridwise).
+          auto gemvParams = GeneralGemmParamsAttr::get(
+              b.getContext(), blockSize, kPerBlock, /*mPerBlock=*/1, nPerBlock,
+              /*kPerThread=*/1, /*mPerThread=*/1, /*nPerThread=*/1, /*kpack=*/1,
+              /*splitKFactor=*/1, /*scheduleVersion=*/1, outputSwizzle);
+          newSpace->tuningRange.insert(
+              cast<RockTuningParamAttrInterface>(gemvParams));
+        }
+      }
+    }
+    // Safety net: if N is so awkward that NO listed nPerBlock divides it (e.g. a
+    // prime-ish N), fall back to nPerBlock=16 only if 16 divides N, else emit the
+    // smallest power-of-two divisor we can, so the tuning space is never empty.
+    if (gemvN % 16 != 0) {
+      for (int64_t npb : {8, 4, 2, 1}) {
+        if (gemvN % npb == 0) {
+          for (uint32_t blockSize : gemvBlockSizes)
+            for (int64_t kPerBlock : gemvKPerBlock) {
+              auto gemvParams = GeneralGemmParamsAttr::get(
+                  b.getContext(), blockSize, kPerBlock, /*mPerBlock=*/1, npb,
+                  /*kPerThread=*/1, /*mPerThread=*/1, /*nPerThread=*/1,
+                  /*kpack=*/1, /*splitKFactor=*/1, /*scheduleVersion=*/1,
+                  outputSwizzle);
+              newSpace->tuningRange.insert(
+                  cast<RockTuningParamAttrInterface>(gemvParams));
+            }
+          break;
+        }
+      }
+    }
+    return;
+  }
+  if (archInfo.isAccel(gemmOp) && !isM1Gemv) {
     for (uint32_t gemmMPerBlock : accelParams[0]) {
       SmallVector<uint32_t> mPerWaveRange =
           computeDPerWave(kind, gemmMPerBlock, waveSize);
@@ -715,7 +795,55 @@ static void createGemmTuningRangeQuick(TuningParamSet *newSpace,
   OpBuilder b(gemmOp.getContext());
   StringAttr arch = rock::getArchValue(gemmOp);
   rock::AmdArchInfo archInfo = rock::lookupArchInfo(arch);
-  if (archInfo.isMfma(gemmOp)) {
+  // M=1 decode GEMV is routed to the general (non-WMMA) path, so its quick
+  // tuning space must be general (v3:) too. Force the general branch for M=1.
+  const bool isM1Gemv = (gemmOp.getGemmSize().m == 1);
+  // M=1 decode GEMV — same gemv-tailored compact set as createGemmTuningRangeBF
+  // (see the rationale there). Quick tuning is what the EP decode path uses, so this
+  // is the config set that actually drives real decode. Keep it identical to BF.
+  if (isM1Gemv) {
+    int64_t outputSwizzle{2};
+    const std::vector<uint32_t> gemvBlockSizes = {64, 128, 256};
+    const std::vector<int64_t> gemvNPerBlock = {16, 32, 64, 128, 256};
+    const std::vector<int64_t> gemvKPerBlock = {8, 16};
+    // ONLY emit nPerBlock that EVENLY DIVIDES N — a non-dividing nPerBlock
+    // pads the last N-block past N, which faults the vectorized B-load + writeback
+    // at launch (CAPTURED: nPerBlock=256 on vocab N=151936). See createGemmTuningRangeBF.
+    const int64_t gemvN = gemmOp.getGemmSize().n;
+    for (uint32_t blockSize : gemvBlockSizes)
+      for (int64_t nPerBlock : gemvNPerBlock) {
+        if (gemvN % nPerBlock != 0)
+          continue;
+        for (int64_t kPerBlock : gemvKPerBlock) {
+          auto gemvParams = GeneralGemmParamsAttr::get(
+              b.getContext(), blockSize, kPerBlock, /*mPerBlock=*/1, nPerBlock,
+              /*kPerThread=*/1, /*mPerThread=*/1, /*nPerThread=*/1, /*kpack=*/1,
+              /*splitKFactor=*/1, /*scheduleVersion=*/1, outputSwizzle);
+          newSpace->tuningRange.insert(
+              cast<RockTuningParamAttrInterface>(gemvParams));
+        }
+      }
+    // Safety net: never leave the tuning space empty for an awkward N.
+    if (gemvN % 16 != 0) {
+      for (int64_t npb : {8, 4, 2, 1}) {
+        if (gemvN % npb == 0) {
+          for (uint32_t blockSize : gemvBlockSizes)
+            for (int64_t kPerBlock : gemvKPerBlock) {
+              auto gemvParams = GeneralGemmParamsAttr::get(
+                  b.getContext(), blockSize, kPerBlock, /*mPerBlock=*/1, npb,
+                  /*kPerThread=*/1, /*mPerThread=*/1, /*nPerThread=*/1,
+                  /*kpack=*/1, /*splitKFactor=*/1, /*scheduleVersion=*/1,
+                  outputSwizzle);
+              newSpace->tuningRange.insert(
+                  cast<RockTuningParamAttrInterface>(gemvParams));
+            }
+          break;
+        }
+      }
+    }
+    return;
+  }
+  if (archInfo.isMfma(gemmOp) && !isM1Gemv) {
     PopulateParamsXDL tuningInfo;
 
     for (AccelGemmParamsAttr param : tuningInfo.orderParams(
@@ -726,7 +854,7 @@ static void createGemmTuningRangeQuick(TuningParamSet *newSpace,
           succeeded(tuningInfo.couldBePerformant(info, param)))
         newSpace->tuningRange.insert(cast<RockTuningParamAttrInterface>(param));
     }
-  } else if (archInfo.isWmma(gemmOp)) {
+  } else if (archInfo.isWmma(gemmOp) && !isM1Gemv) {
     // Wmma
     PopulateParamsWmma tuningInfo;
     for (AccelGemmParamsAttr param : tuningInfo.orderParams(

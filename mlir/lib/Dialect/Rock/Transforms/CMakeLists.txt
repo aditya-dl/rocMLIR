@@ -14,6 +14,7 @@ add_rocmlir_dialect_library(MLIRRockTransforms
   EmulateNarrowType.cpp
   FoldBroadcast.cpp
   GemmToGridwise.cpp
+  GemvLowering.cpp
   RockMultibuffer.cpp
   RockPipeline.cpp
   Regularize.cpp

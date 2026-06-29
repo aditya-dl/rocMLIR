@@ -196,6 +196,10 @@ void rock::buildKernelPipeline(OpPassManager &pm,
     funcPm.addPass(rock::createRockGemmToGridwisePass());
     funcPm.addPass(rock::createRockRegularizePass());
     funcPm.addPass(rock::createRockShuffleGemmForReductions());
+    // lower rock.gridwise_gemv (M=1 decode GEMV) before the general
+    // gridwise-to-blockwise pass (which only handles gemm/accel). Emits a
+    // gpu.subgroup_reduce that the later RockSubgroupReduceToDPPPass lowers.
+    funcPm.addPass(rock::createRockGemvLoweringPass());
     funcPm.addPass(rock::createRockGridwiseGemmToBlockwisePass());
     funcPm.addPass(rock::createRockBlockwiseLoadTileToThreadwisePass());
 

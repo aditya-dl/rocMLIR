@@ -230,6 +230,15 @@ LogicalResult PopulateParams::obtainTuningParameters(
     OpBuilder &b, const PopulateParamsInfo &info, const StringRef perfConfig,
     GeneralGemmParamsAttr &validParams) {
 
+  // the M=1 decode GEMV takes the general (non-accel) path, but its
+  // lowering (GemvLowering.cpp) consumes ONLY blockSize and nPerBlock — it has
+  // no M tile and does its own per-thread K-reduction, so mPerBlock/mPerThread/
+  // nPerThread are unused. The general-gemm cluster validity check
+  // (calculateBlockGemmPerformanceParameters: mPerThread/nPerThread in [2,4],
+  // mPerBlock % cluster == 0) is meaningless for it and would reject every
+  // gemv config (mPerBlock=mPerThread=nPerThread=1). Bypass that check for M=1.
+  const bool isM1Gemv = (info.gemmSize.m == 1);
+
   if (!perfConfig.empty()) {
     // Under two scenarios can we receive a perfConfig:
     // 1. This is tuning mode
@@ -239,6 +248,8 @@ LogicalResult PopulateParams::obtainTuningParameters(
     if (parsedParams) {
       validParams = parsedParams;
       LLVM_DEBUG(llvm::dbgs() << validParams << "\n");
+      if (isM1Gemv)
+        return success();
       return populateDerived(validParams);
     }
     // Signal the client if perfConfig is passed in but is invalid
